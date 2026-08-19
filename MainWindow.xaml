@@ -1,0 +1,90 @@
+<Window x:Class="PriceTicker.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d"
+        Title="PriceTicker"
+        Height="114" Width="214"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        WindowStartupLocation="Manual"
+        TextOptions.TextFormattingMode="Display"
+        TextOptions.TextRenderingMode="ClearType">
+    <Window.Resources>
+        <Style x:Key="MiniBtn" TargetType="Button">
+            <Setter Property="Width" Value="20"/>
+            <Setter Property="Height" Value="20"/>
+            <Setter Property="Foreground" Value="#FF8A8A8A"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="bd" Background="{TemplateBinding Background}" CornerRadius="5">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="bd" Property="Background" Value="#28FFFFFF"/>
+                                <Setter Property="Foreground" Value="#FFCCCCCC"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Border x:Name="RootBorder" CornerRadius="12" Padding="11,7"
+            BorderThickness="1" BorderBrush="#22FFFFFF"
+            MouseLeftButtonDown="RootBorder_MouseLeftButtonDown">
+        <Border.Background>
+            <SolidColorBrush x:Name="RootBg" Color="#E61B1D28"/>
+        </Border.Background>
+        <Border.Effect>
+            <DropShadowEffect BlurRadius="10" ShadowDepth="1" Opacity="0.25" Color="Black"/>
+        </Border.Effect>
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <!-- 顶栏：状态点 + 币种(右键切换) + 操作按钮 -->
+            <Grid Grid.Row="0">
+                <StackPanel x:Name="SymbolPanel" Orientation="Horizontal" VerticalAlignment="Center"
+                            Cursor="Hand" ToolTip="右键切换币种">
+                    <Ellipse x:Name="StatusDot" Width="6" Height="6" Fill="#FFC2866E" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="SymbolText" Text="ETH" FontWeight="SemiBold" Foreground="#FFB0B0B0" FontSize="12" VerticalAlignment="Center"/>
+                    <TextBlock Text="/USDT" Foreground="#FF6E6E6E" FontSize="10" VerticalAlignment="Center" Margin="2,1,0,0"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+                    <Button x:Name="MinBtn" Style="{StaticResource MiniBtn}" Content="—" Click="MinBtn_Click" ToolTip="最小化到托盘"/>
+                    <Button x:Name="CloseBtn" Style="{StaticResource MiniBtn}" Content="✕" Click="CloseBtn_Click" ToolTip="最小化到托盘" Margin="2,0,0,0"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- 价格 -->
+            <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,2,0,0">
+                <TextBlock x:Name="PriceText" Text="--"
+                           FontSize="24" FontWeight="SemiBold"
+                           Foreground="#FFC4C4C4" FontFamily="Consolas,Segoe UI"
+                           HorizontalAlignment="Center"/>
+                <TextBlock x:Name="ChangeText" Text="" FontSize="10.5" FontFamily="Consolas,Segoe UI"
+                           Foreground="#FF7E7E7E" HorizontalAlignment="Center" Margin="0,1,0,0"/>
+            </StackPanel>
+
+            <!-- 时间 -->
+            <TextBlock x:Name="StatusText" Grid.Row="2" Text="--:--:--" FontSize="9.5"
+                       Foreground="#FF646464" HorizontalAlignment="Center" Margin="0,1,0,0"/>
+        </Grid>
+    </Border>
+</Window>

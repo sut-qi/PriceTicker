@@ -1,0 +1,376 @@
+using System.Globalization;
+using System.IO;
+using System.Net.Http;
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+
+namespace PriceTicker.Services;
+
+/// <summary>价格数据源。</summary>
+public enum PriceSource { Binance, Okx, Gate }
+
+/// <summary>
+/// 价格获取服务基类：以 WebSocket 实时推送为主，REST 接口用于初始价格与断线兜底。
+/// </summary>
+public abstract class PriceService : IDisposable
+{
+    protected readonly string Symbol;
+    protected HttpClient Http { get; }
+    private ClientWebSocket? _ws;
+    private CancellationTokenSource _cts = new();
+    private Task? _receiveTask;
+    private Task? _fallbackTask;
+    private readonly object _fallbackLock = new();
+    private bool _wsConnected;
+    private bool _disposed;
+
+    public decimal LastPrice { get; protected set; }
+    public DateTime LastUpdateTime { get; protected set; }
+
+    public event EventHandler<(decimal Price, DateTime Time)>? PriceUpdated;
+    public event EventHandler<string>? StatusChanged;
+
+    protected PriceService(string symbol)
+    {
+        Symbol = symbol.ToUpperInvariant();
+        Http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+    }
+
+    protected abstract string WsUrl { get; }
+    protected abstract string RestUrl { get; }
+    /// <summary>WebSocket 连接建立后回调（OKX 用于发送订阅消息，币安无需操作）。</summary>
+    protected abstract Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct);
+    protected abstract decimal? ParseRestPrice(string json);
+    protected abstract decimal? ParseWsPrice(ReadOnlySpan<byte> data);
+
+    /// <summary>应用层心跳回复（服务端发 ping 时回 pong，无心跳机制返回 null）。</summary>
+    protected virtual byte[]? GetPongMessage() => null;
+
+    protected void RaisePrice(decimal price)
+    {
+        LastPrice = price;
+        LastUpdateTime = DateTime.Now;
+        PriceUpdated?.Invoke(this, (price, LastUpdateTime));
+    }
+
+    protected void RaiseStatus(string s) => StatusChanged?.Invoke(this, s);
+
+    /// <summary>按数据源创建对应服务实例。</summary>
+    public static PriceService Create(PriceSource source, string symbol) => source switch
+    {
+        PriceSource.Okx => new OkxPriceService(symbol),
+        PriceSource.Gate => new GatePriceService(symbol),
+        _ => new BinancePriceService(symbol),
+    };
+
+    public async Task StartAsync()
+    {
+        await FetchRestAsync().ConfigureAwait(false);
+        _receiveTask = Task.Run(WebSocketLoopAsync);
+    }
+
+    private async Task FetchRestAsync()
+    {
+        try
+        {
+            using var resp = await Http.GetAsync(RestUrl, _cts.Token).ConfigureAwait(false);
+            resp.EnsureSuccessStatusCode();
+            var json = await resp.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
+            var price = ParseRestPrice(json);
+            if (price.HasValue) RaisePrice(price.Value);
+            RaiseStatus("已获取价格 (REST)");
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            RaiseStatus($"REST 请求失败: {ex.Message}");
+        }
+    }
+
+    private async Task WebSocketLoopAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            try
+            {
+                _ws = new ClientWebSocket();
+                await _ws.ConnectAsync(new Uri(WsUrl), _cts.Token).ConfigureAwait(false);
+                _wsConnected = true;
+                RaiseStatus("WebSocket 已连接 (实时推送)");
+                await OnConnectedAsync(_ws, _cts.Token).ConfigureAwait(false);
+                await ReceiveLoopAsync(_ws).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex)
+            {
+                RaiseStatus($"WebSocket 断开: {ex.Message}，启用 HTTP 兜底");
+            }
+            finally
+            {
+                _wsConnected = false;
+                _ws?.Dispose();
+                _ws = null;
+            }
+
+            if (_cts.IsCancellationRequested) break;
+
+            EnsureFallback();
+
+            try { await Task.Delay(TimeSpan.FromSeconds(3), _cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private void EnsureFallback()
+    {
+        lock (_fallbackLock)
+        {
+            if (_fallbackTask == null || _fallbackTask.IsCompleted)
+                _fallbackTask = Task.Run(FallbackPollLoopAsync);
+        }
+    }
+
+    /// <summary>WebSocket 断线期间，用 REST 轮询兜底，直到 WebSocket 恢复。</summary>
+    private async Task FallbackPollLoopAsync()
+    {
+        while (!_cts.IsCancellationRequested && !_wsConnected)
+        {
+            await FetchRestAsync().ConfigureAwait(false);
+            try { await Task.Delay(TimeSpan.FromSeconds(2), _cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private async Task ReceiveLoopAsync(ClientWebSocket ws)
+    {
+        var buffer = new byte[4096];
+        using var ms = new MemoryStream();
+        while (!_cts.IsCancellationRequested && ws.State == WebSocketState.Open)
+        {
+            ms.SetLength(0);
+            WebSocketReceiveResult result;
+            do
+            {
+                result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token).ConfigureAwait(false);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "closing", _cts.Token).ConfigureAwait(false); } catch { }
+                    return;
+                }
+                ms.Write(buffer, 0, result.Count);
+            } while (!result.EndOfMessage);
+
+            var buf = ms.GetBuffer();
+            int len = (int)ms.Length;
+
+            // OKX 应用层心跳：服务端发 {"event":"ping"}，需回 {"event":"pong"}（币安无此机制，不会触发）
+            if (IsPingMessage(buf, len))
+            {
+                var pong = GetPongMessage();
+                if (pong != null)
+                {
+                    try { await ws.SendAsync(pong, WebSocketMessageType.Text, true, _cts.Token).ConfigureAwait(false); } catch { }
+                }
+                continue;
+            }
+
+            var price = ParseWsPrice(buf.AsSpan(0, len));
+            if (price.HasValue) RaisePrice(price.Value);
+        }
+    }
+
+    private static bool IsPingMessage(byte[] buf, int len) => buf.AsSpan(0, len).IndexOf("ping\""u8) >= 0;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _cts.Cancel(); } catch { }
+        try { _ws?.Dispose(); } catch { }
+        Http.Dispose();
+        _cts.Dispose();
+    }
+}
+
+/// <summary>币安 U 本位合约数据源。需代理访问。</summary>
+public sealed class BinancePriceService : PriceService
+{
+    public BinancePriceService(string symbol) : base(symbol) { }
+
+    protected override string WsUrl => $"wss://fstream.binance.com/ws/{Symbol.ToLowerInvariant()}@trade";
+    protected override string RestUrl => $"https://fapi.binance.com/fapi/v1/ticker/price?symbol={Symbol}";
+    protected override Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct) => Task.CompletedTask;
+
+    protected override decimal? ParseRestPrice(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("price", out var p) && p.ValueKind == JsonValueKind.String)
+                return decimal.Parse(p.GetString()!, NumberStyles.Any, CultureInfo.InvariantCulture);
+        }
+        catch { }
+        return null;
+    }
+
+    protected override decimal? ParseWsPrice(ReadOnlySpan<byte> data)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(data);
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("p"u8))
+                {
+                    if (reader.Read() && reader.TokenType == JsonTokenType.String)
+                        return decimal.Parse(reader.ValueSpan, NumberStyles.Any, CultureInfo.InvariantCulture);
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+}
+
+/// <summary>欧易（OKX）合约数据源。国内可直连，无需代理。</summary>
+public sealed class OkxPriceService : PriceService
+{
+    private readonly string _instId; // 例如 ETH-USDT-SWAP
+
+    public OkxPriceService(string symbol) : base(symbol)
+    {
+        // 币安符号 ETHUSDT → OKX 合约 instId ETH-USDT-SWAP
+        var s = Symbol;
+        _instId = s.EndsWith("USDT", StringComparison.OrdinalIgnoreCase)
+            ? $"{s[..^4]}-USDT-SWAP"
+            : s;
+    }
+
+    protected override string WsUrl => "wss://ws.okx.com:8443/ws/v5/public";
+    protected override string RestUrl => $"https://www.okx.com/api/v5/market/ticker?instId={_instId}";
+
+    protected override async Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
+    {
+        // OKX 需主动发送订阅消息
+        var sub = $"{{\"op\":\"subscribe\",\"args\":[{{\"channel\":\"tickers\",\"instId\":\"{_instId}\"}}]}}";
+        var bytes = Encoding.UTF8.GetBytes(sub);
+        await ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+    }
+
+    protected override byte[]? GetPongMessage() => Encoding.UTF8.GetBytes("{\"event\":\"pong\"}");
+
+    protected override decimal? ParseRestPrice(string json)
+    {
+        // {"code":"0","data":[{"last":"1921.82","open24h":"...","ts":"..."}]}
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("data", out var data) && data.GetArrayLength() > 0)
+            {
+                if (data[0].TryGetProperty("last", out var last) && last.ValueKind == JsonValueKind.String)
+                    return decimal.Parse(last.GetString()!, NumberStyles.Any, CultureInfo.InvariantCulture);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    protected override decimal? ParseWsPrice(ReadOnlySpan<byte> data)
+    {
+        // 推送: {"arg":{...},"data":[{"last":"1921.82","lastSz":"...","open24h":"...","ts":"..."}]}
+        try
+        {
+            var reader = new Utf8JsonReader(data);
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("last"u8))
+                {
+                    if (reader.Read() && reader.TokenType == JsonTokenType.String)
+                        return decimal.Parse(reader.ValueSpan, NumberStyles.Any, CultureInfo.InvariantCulture);
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+}
+
+/// <summary>Gate.io 现货数据源。国内可直连，无需代理。</summary>
+public sealed class GatePriceService : PriceService
+{
+    private readonly string _pair; // 例如 ETH_USDT
+
+    public GatePriceService(string symbol) : base(symbol)
+    {
+        // ETHUSDT → ETH_USDT
+        var s = Symbol;
+        _pair = s.EndsWith("USDT", StringComparison.OrdinalIgnoreCase)
+            ? $"{s[..^4]}_USDT"
+            : s;
+    }
+
+    protected override string WsUrl => "wss://fx-ws.gateio.ws/v4/ws/usdt";
+    protected override string RestUrl => $"https://api.gateio.ws/api/v4/futures/usdt/tickers?contract={_pair}";
+
+    protected override async Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct)
+    {
+        // Gate.io v4：发送订阅消息
+        var sub = $"{{\"time\":{DateTimeOffset.UtcNow.ToUnixTimeSeconds()},\"channel\":\"futures.trades\",\"event\":\"subscribe\",\"payload\":[\"{_pair}\"]}}";
+        var bytes = Encoding.UTF8.GetBytes(sub);
+        await ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+
+        // Gate.io 要求客户端主动维持心跳：每 10 秒发 ping，否则 30 秒后服务端断开
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+                    if (ws.State != WebSocketState.Open) break;
+                    var ping = Encoding.UTF8.GetBytes($"{{\"time\":{DateTimeOffset.UtcNow.ToUnixTimeSeconds()},\"channel\":\"futures.ping\"}}");
+                    await ws.SendAsync(ping, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                }
+            }
+            catch { }
+        }, ct);
+    }
+
+    protected override byte[]? GetPongMessage() => Encoding.UTF8.GetBytes("{\"time\":0,\"channel\":\"futures.pong\"}");
+
+    protected override decimal? ParseRestPrice(string json)
+    {
+        // [{"contract":"ETH_USDT","last":"1922.89","mark_price":"...","funding_rate":"...",...}]
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() > 0)
+            {
+                if (doc.RootElement[0].TryGetProperty("last", out var last) && last.ValueKind == JsonValueKind.String)
+                    return decimal.Parse(last.GetString()!, NumberStyles.Any, CultureInfo.InvariantCulture);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    protected override decimal? ParseWsPrice(ReadOnlySpan<byte> data)
+    {
+        // 推送: {"time":...,"channel":"futures.trades","event":"update","result":{"size":...,"id":...,"price":"1924.24","contract":"ETH_USDT"}}
+        try
+        {
+            var reader = new Utf8JsonReader(data);
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("price"u8))
+                {
+                    if (reader.Read() && reader.TokenType == JsonTokenType.String)
+                        return decimal.Parse(reader.ValueSpan, NumberStyles.Any, CultureInfo.InvariantCulture);
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+}

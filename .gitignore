@@ -1,0 +1,29 @@
+# .NET 构建产物
+bin/
+obj/
+
+# Visual Studio 临时文件
+*.user
+*.suo
+.vs/
+
+# Rider / VSCode
+.idea/
+.vscode/
+
+# 日志与缓存
+*.log
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+
+# NuGet
+*.nupkg
+*.snupkg
+**/[Pp]ackages/*
+!**/[Pp]ackages/build/
+
+# 其他
+*.pdb
+*.cache
