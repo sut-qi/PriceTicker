@@ -1,0 +1,32 @@
+README.md
+  s_6cc2e24a3206e5::t_7a19b15cd31679 1-85
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.6.2",
+  "base_commit_sha": "8d313294cc6cf7f51690e396a7f651b28091d2ca",
+  "prompts": {},
+  "sessions": {
+    "s_6cc2e24a3206e5": {
+      "agent_id": {
+        "tool": "trae",
+        "id": "6a85541078dce850b2ee0793",
+        "model": "glm-5.2"
+      },
+      "human_author": "qict <qict@asiainfo.com>",
+      "custom_attributes": {
+        "tool_type": "builtin",
+        "external_session_id": "6a85541078dce850b2ee0793",
+        "operation_id": "6a85571578dce850b2ee07f0",
+        "tool_id": "icube:applyChatSnapshotPatch",
+        "source_scene": "agent",
+        "runtime_client": "trae-tob-git-ai",
+        "session_id": "6a85541078dce850b2ee0793",
+        "dedupe_key": "6a85541078dce850b2ee0793:6a85571578dce850b2ee07f0:afterEdit:2e2355c8",
+        "client_type": "ide",
+        "edit_kind": "file_edit",
+        "tool_use_id": "6a85571578dce850b2ee07f0"
+      }
+    }
+  }
+}
