@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.WebSockets;
 using System.Text;
@@ -24,6 +25,7 @@ public abstract class PriceService : IDisposable
     private readonly object _fallbackLock = new();
     private bool _wsConnected;
     private bool _disposed;
+    private readonly bool _useSystemProxy;
 
     public decimal LastPrice { get; protected set; }
     public DateTime LastUpdateTime { get; protected set; }
@@ -31,10 +33,14 @@ public abstract class PriceService : IDisposable
     public event EventHandler<(decimal Price, DateTime Time)>? PriceUpdated;
     public event EventHandler<string>? StatusChanged;
 
-    protected PriceService(string symbol)
+    protected PriceService(string symbol, bool useSystemProxy = true)
     {
         Symbol = symbol.ToUpperInvariant();
-        Http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        _useSystemProxy = useSystemProxy;
+        // 显式构造 handler：直连源(useSystemProxy=false)完全绕过系统代理，
+        // 避免 .NET 进程级缓存 HttpClient.DefaultProxy 把"启动时的代理状态"锁定，导致之后开关代理/切换源后仍走旧代理
+        var handler = new SocketsHttpHandler { UseProxy = useSystemProxy };
+        Http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(5) };
     }
 
     protected abstract string WsUrl { get; }
@@ -46,6 +52,10 @@ public abstract class PriceService : IDisposable
 
     /// <summary>应用层心跳回复（服务端发 ping 时回 pong，无心跳机制返回 null）。</summary>
     protected virtual byte[]? GetPongMessage() => null;
+
+    /// <summary>接收数据超时（秒）：WS 已连接但持续此时长未收到任何帧（含心跳）则视为假死，主动断开重连。
+    /// 币安无服务端 ping 且合约交易频繁，可用较短阈值；OKX/Gate 有服务端 ping，需大于 ping 间隔。</summary>
+    protected virtual int ReceiveTimeoutSeconds => 30;
 
     protected void RaisePrice(decimal price)
     {
@@ -66,8 +76,9 @@ public abstract class PriceService : IDisposable
 
     public async Task StartAsync()
     {
-        await FetchRestAsync().ConfigureAwait(false);
+        // 并行启动 WebSocket 与初始 REST 拉取：WS 立即开始握手，避免 REST 阻塞导致切换后首屏数据迟迟不到
         _receiveTask = Task.Run(WebSocketLoopAsync);
+        await FetchRestAsync().ConfigureAwait(false);
     }
 
     private async Task FetchRestAsync()
@@ -95,13 +106,26 @@ public abstract class PriceService : IDisposable
             try
             {
                 _ws = new ClientWebSocket();
-                await _ws.ConnectAsync(new Uri(WsUrl), _cts.Token).ConfigureAwait(false);
+                // 直连源绕过系统代理（与 HttpClient 保持一致）
+                if (!_useSystemProxy) _ws.Options.Proxy = new WebProxy();
+                // 连接 watchdog：10s 内必须完成握手，否则视为连接失败，触发兜底
+                // （避免代理完成 TCP/HTTP 升级但 WS 握手悬挂导致整个循环卡死）
+                using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+                {
+                    connectCts.CancelAfter(TimeSpan.FromSeconds(10));
+                    await _ws.ConnectAsync(new Uri(WsUrl), connectCts.Token).ConfigureAwait(false);
+                }
                 _wsConnected = true;
                 RaiseStatus("WebSocket 已连接 (实时推送)");
                 await OnConnectedAsync(_ws, _cts.Token).ConfigureAwait(false);
                 await ReceiveLoopAsync(_ws).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { break; }
+            catch (OperationCanceledException)
+            {
+                // 来自 connectCts 的超时取消（10s 未完成握手）
+                RaiseStatus("WebSocket 连接超时 (10s)，启用 HTTP 兜底");
+            }
             catch (Exception ex)
             {
                 RaiseStatus($"WebSocket 断开: {ex.Message}，启用 HTTP 兜底");
@@ -152,7 +176,20 @@ public abstract class PriceService : IDisposable
             WebSocketReceiveResult result;
             do
             {
-                result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), _cts.Token).ConfigureAwait(false);
+                // 数据 watchdog：持续 ReceiveTimeoutSeconds 未收到任何帧（含心跳）则视为连接假死
+                // （代理可能让握手成功但不透传数据帧，导致 ReceiveAsync 无限阻塞、兜底又不启动）
+                using var receiveCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                receiveCts.CancelAfter(TimeSpan.FromSeconds(ReceiveTimeoutSeconds));
+                try
+                {
+                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), receiveCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+                {
+                    // 仅超时（非外部取消）：主动断开，由 WebSocketLoopAsync 的 finally/EnsureFallback 接管重连+兜底
+                    RaiseStatus($"WebSocket {ReceiveTimeoutSeconds} 秒未收到数据，疑似假死，主动断开重连");
+                    return;
+                }
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
                     try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "closing", _cts.Token).ConfigureAwait(false); } catch { }
@@ -201,6 +238,9 @@ public sealed class BinancePriceService : PriceService
     protected override string WsUrl => $"wss://fstream.binance.com/ws/{Symbol.ToLowerInvariant()}@trade";
     protected override string RestUrl => $"https://fapi.binance.com/fapi/v1/ticker/price?symbol={Symbol}";
     protected override Task OnConnectedAsync(ClientWebSocket ws, CancellationToken ct) => Task.CompletedTask;
+
+    // 币安 raw stream 无服务端 ping，且 top 合约交易频繁，10 秒收不到任何帧即可判定为假死
+    protected override int ReceiveTimeoutSeconds => 10;
 
     protected override decimal? ParseRestPrice(string json)
     {
@@ -301,7 +341,7 @@ public sealed class GatePriceService : PriceService
 {
     private readonly string _pair; // 例如 ETH_USDT
 
-    public GatePriceService(string symbol) : base(symbol)
+    public GatePriceService(string symbol) : base(symbol, useSystemProxy: false)
     {
         // ETHUSDT → ETH_USDT
         var s = Symbol;

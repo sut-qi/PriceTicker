@@ -56,6 +56,7 @@
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
             <!-- 顶栏：状态点 + 币种(右键切换) + 操作按钮 -->
@@ -78,13 +79,21 @@
                            FontSize="24" FontWeight="SemiBold"
                            Foreground="#FFC4C4C4" FontFamily="Consolas,Segoe UI"
                            HorizontalAlignment="Center"/>
-                <TextBlock x:Name="ChangeText" Text="" FontSize="10.5" FontFamily="Consolas,Segoe UI"
-                           Foreground="#FF7E7E7E" HorizontalAlignment="Center" Margin="0,1,0,0"/>
             </StackPanel>
 
-            <!-- 时间 -->
-            <TextBlock x:Name="StatusText" Grid.Row="2" Text="--:--:--" FontSize="9.5"
-                       Foreground="#FF646464" HorizontalAlignment="Center" Margin="0,1,0,0"/>
+            <!-- 时间 + 交易窗口倒计时 -->
+            <Grid Grid.Row="2">
+                <TextBlock x:Name="StatusText" Text="--:--:--" FontSize="9.5"
+                           Foreground="#FF646464" HorizontalAlignment="Center" Margin="0,1,0,0"/>
+                <TextBlock x:Name="TradeCountdownText" Text="" FontSize="9.5" FontFamily="Consolas,Segoe UI"
+                           HorizontalAlignment="Right" Margin="0,1,0,0" Visibility="Collapsed"/>
+            </Grid>
+
+            <!-- 交易窗口进度条（托盘开关，默认隐藏）：0-29s 绿/30-59s 红，宽度随当前半分钟剩余时间递减 -->
+            <Grid Grid.Row="3" x:Name="TradeProgressContainer" Height="2" Margin="0,3,0,1" Visibility="Collapsed">
+                <Border Background="#22FFFFFF" CornerRadius="1"/>
+                <Border x:Name="TradeProgressFill" Width="0" HorizontalAlignment="Left" Background="#FF6FAE7A" CornerRadius="1"/>
+            </Grid>
         </Grid>
     </Border>
 </Window>
